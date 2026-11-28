@@ -5,6 +5,9 @@
 # (short-lived, signed) audio URL via the "stream" endpoint, and writes
 # markdown (with an HTML5 <audio> element per track) to stdout as the
 # JSON wrapper that ArchiveUrlJob#interpret_tool_output expects.
+# ⚠️ the CDN is speed limiting the audio file download. The 22 minute
+# audio file I tested with took about seven minutes to download. So,
+# be patient with downloads from this site.
 #
 # Usage: bin/whysper_archiver <url>
 # The URL should be of the form: https://whysper.me/p/<slug>-<post_id>
