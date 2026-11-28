@@ -17,13 +17,21 @@ tools:
       - patreon.com
     handles_download: true
     command: "bundle exec bin/patreon_archiver {URL}"
+  - name: whysper
+    domains:
+      - whysper.me
+    handles_download: true
+    command: "bundle exec bin/whysper_archiver {URL}"
   # Add per-domain tools below. The first tool whose domains list matches
   # the URL's hostname is used; if none match, the default tool is used.
   # Subdomain matching is automatic: "youtube.com" also matches "www.youtube.com".
   # Available placeholders: {TEMPFILE} (path to downloaded HTML), {URL} (original URL)
   #
-  # NOTE: all archiving tools are expected to return a markdown version of the HTML
-  # that is contained in TEMPFILE
+  # NOTE: tools using {TEMPFILE} convert the downloaded HTML; tools using {URL}
+  # (handles_download: true) fetch the content themselves. Tools built on
+  # bin/archive_tool_helper.rb print a {"status": "SUCCESS"|"ERROR", ...} JSON
+  # wrapper (exit 0) that ArchiveUrlJob#interpret_tool_output unpacks; any other
+  # stdout is treated as raw Markdown.
   #
   # - name: my_tool
   #   domains:

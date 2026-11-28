@@ -1,0 +1,233 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Fetches a whysper.me post via their JSON API, resolves each track's
+# (short-lived, signed) audio URL via the "stream" endpoint, and writes
+# markdown (with an HTML5 <audio> element per track) to stdout as the
+# JSON wrapper that ArchiveUrlJob#interpret_tool_output expects.
+#
+# Usage: bin/whysper_archiver <url>
+# The URL should be of the form: https://whysper.me/p/<slug>-<post_id>
+#
+# API notes (verified 2026-11-28, no auth required):
+#   GET https://api.whysper.me/api/posts/<post_id>
+#     -> {"post": {title, body (markdown), tags[], links[], credits[], user{}, tracks[]}}
+#   GET https://api.whysper.me/api/posts/<post_id>/tracks/<track_id>/stream
+#     -> {"url": "https://cdn.whysper.me/....mp3?token=...&expires=...", "expires_in": 3605}
+# The signed URL expires in about an hour. That's fine: ArchiveUrlJob downloads
+# the audio immediately after this tool returns.
+
+require "uri"
+require "json"
+require "httparty"
+require_relative "../app/lib/backup_brain/request_headers"
+require_relative "archive_tool_helper"
+include ArchiveToolHelper # rubocop:disable Style/MixinUsage
+# error_json_and_exit + success_json_and_exit
+
+SITE_URL = "https://whysper.me"
+API_BASE = "https://api.whysper.me/api"
+
+AUDIO_MIME_TYPES = {
+  ".mp3" => "audio/mpeg",
+  ".m4a" => "audio/mp4",
+  ".mp4" => "audio/mp4",
+  ".ogg" => "audio/ogg",
+  ".oga" => "audio/ogg",
+  ".opus" => "audio/ogg",
+  ".wav" => "audio/wav",
+  ".flac" => "audio/flac",
+  ".aac" => "audio/aac"
+}.freeze
+
+# The CDN currently serves mp3. Default to that rather than "audio/*", which
+# Archive.extension_for_mime_type can't map to a file extension.
+def mime_type_for(audio_url)
+  ext = File.extname(URI.parse(audio_url).path.to_s).downcase
+  AUDIO_MIME_TYPES.fetch(ext, "audio/mpeg")
+rescue URI::InvalidURIError
+  "audio/mpeg"
+end
+
+# https://whysper.me/p/some-long-slug-XaplkEj7ayHV -> "XaplkEj7ayHV"
+def extract_post_id(url)
+  segment = url.match(%r{whysper\.me/p/([^/?#]+)}i)&.[](1)
+  return nil if segment.nil? || segment.empty?
+  segment.split("-").last
+end
+
+def api_get(uri, headers)
+  response = HTTParty.get(uri, headers: headers)
+  [response.code, response.body]
+end
+
+def present?(value)
+  !(value.nil? || (value.respond_to?(:empty?) && value.empty?))
+end
+
+if ARGV.size != 1
+  error_json_and_exit(note: "Invalid usage. Takes a single url as its argument", exception: nil)
+  exit 64 # EX_USAGE - can't happen
+end
+
+archiver_logger.info("[#{File.basename($0)}] start url=#{ARGV[0]}")
+begin
+  url = ARGV[0]
+
+  post_id = extract_post_id(url)
+  unless present?(post_id)
+    error_json_and_exit(note: "whysper_archiver: could not extract post id from URL: #{url}",
+      exception: nil)
+    exit 64 # EX_USAGE - can't happen
+  end
+
+  # Domain-matched headers from config, with the headers the site's own
+  # front-end sends to its API layered on top.
+  request_headers = BackupBrain::RequestHeaders.new
+    .headers_for("#{SITE_URL}/")
+    .merge(
+      "Accept" => "application/json",
+      "Origin" => SITE_URL,
+      "Referer" => "#{SITE_URL}/",
+      "Sec-Fetch-Dest" => "empty",
+      "Sec-Fetch-Mode" => "cors",
+      "Sec-Fetch-Site" => "same-site"
+    )
+
+  post_uri = "#{API_BASE}/posts/#{post_id}"
+  begin
+    code, body = api_get(post_uri, request_headers)
+  rescue => e
+    error_json_and_exit(note: "whysper_archiver: API request failed for #{post_uri}", exception: e)
+    exit 69 # EX_UNAVAILABLE - can't happen
+  end
+
+  unless code < 400
+    error_json_and_exit(note: "whysper_archiver: API returned #{code} for post #{post_id}",
+      exception: nil,
+      additional_info: body)
+    exit 75 # EX_TEMPFAIL - can't happen
+  end
+
+  begin
+    post = JSON.parse(body)["post"]
+  rescue JSON::ParserError => e
+    error_json_and_exit(note: "whysper_archiver: could not parse API response",
+      exception: e,
+      additional_info: body)
+    exit 65 # EX_DATAERR - can't happen
+  end
+
+  unless post.is_a?(Hash)
+    error_json_and_exit(note: "whysper_archiver: no post in API response",
+      exception: nil,
+      additional_info: body)
+    exit 65 # EX_DATAERR - can't happen
+  end
+
+  tracks = Array(post["tracks"])
+  if tracks.empty?
+    error_json_and_exit(note: "whysper_archiver: post #{post_id} has no tracks",
+      exception: nil,
+      additional_info: JSON.pretty_generate(post))
+    exit 66 # EX_NOINPUT - can't happen
+  end
+
+  # Resolve each track's signed audio URL. A single bad track is skipped,
+  # but at least one must succeed.
+  resolved_tracks = tracks.filter_map do |track|
+    track_id = track["id"]
+    next nil unless present?(track_id)
+
+    stream_uri = "#{API_BASE}/posts/#{post_id}/tracks/#{track_id}/stream"
+    begin
+      stream_code, stream_body = api_get(stream_uri, request_headers)
+      if stream_code >= 400
+        archiver_logger.warn("[#{File.basename($0)}] stream endpoint returned #{stream_code} for track #{track_id}")
+        next nil
+      end
+      audio_url = JSON.parse(stream_body)["url"]
+    rescue => e
+      archiver_logger.warn("[#{File.basename($0)}] could not resolve stream for track #{track_id}: #{e.message}")
+      next nil
+    end
+
+    unless present?(audio_url)
+      archiver_logger.warn("[#{File.basename($0)}] no url in stream response for track #{track_id}")
+      next nil
+    end
+
+    {title: track["title"].to_s.strip, url: audio_url}
+  end
+
+  if resolved_tracks.empty?
+    error_json_and_exit(note: "whysper_archiver: could not resolve an audio URL for any track of post #{post_id}",
+      exception: nil,
+      additional_info: JSON.pretty_generate(post))
+    exit 69 # EX_UNAVAILABLE - can't happen
+  end
+
+  title = post["title"].to_s.strip
+  title = resolved_tracks.first[:title] unless present?(title)
+  title = post_id unless present?(title)
+
+  user = post["user"]
+  byline = nil
+  if user.is_a?(Hash) && present?(user["username"])
+    byline = if present?(user["url"])
+      "by [#{user["username"]}](#{SITE_URL}#{user["url"]})"
+    else
+      "by #{user["username"]}"
+    end
+  end
+
+  audio_blocks = resolved_tracks.map do |track|
+    heading = (resolved_tracks.size > 1 && present?(track[:title])) ? "## #{track[:title]}\n" : ""
+    <<~END
+      #{heading}<audio id="player" controls>
+          <source src="#{track[:url]}" type="#{mime_type_for(track[:url])}" />
+      </audio>
+    END
+  end.join("\n")
+
+  description = post["body"].to_s.strip
+
+  credits = Array(post["credits"]).filter_map do |credit|
+    next nil unless credit.is_a?(Hash) && present?(credit["name"])
+    present?(credit["role"]) ? "#{credit["role"]}: #{credit["name"]}" : credit["name"]
+  end
+  credits_line = credits.empty? ? "" : "**Credits:** #{credits.join(", ")}"
+
+  links = Array(post["links"]).filter_map do |link|
+    next nil unless link.is_a?(Hash) && present?(link["url"])
+    label = present?(link["label"]) ? link["label"] : link["url"]
+    "[#{label}](#{link["url"]})"
+  end
+  links_line = links.empty? ? "" : "**Also on:** #{links.join(", ")}"
+
+  tags = Array(post["tags"]).map(&:to_s).map(&:strip).reject(&:empty?).join(", ")
+
+  markdown = <<~END
+    # #{title}
+
+    #{byline || ""}
+
+    #{audio_blocks}
+
+    #{description}
+
+    #{credits_line}
+
+    #{links_line}
+
+    #{tags}
+  END
+
+  # collapse the blank lines left by omitted optional sections
+  markdown = markdown.gsub(/\n{3,}/, "\n\n")
+
+  success_json_and_exit(markdown: markdown)
+rescue => e
+  error_json_and_exit(note: "Unexpected Exception", exception: e)
+  exit 75 # EX_TEMPFAIL - can't happen
+end
